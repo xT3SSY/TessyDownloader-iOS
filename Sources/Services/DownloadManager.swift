@@ -24,6 +24,10 @@ final class DownloadManager: ObservableObject {
     @Published var warningText: String?
     @Published var lastSaveMessage: String?
 
+    /// Post con più foto/video: l'utente sceglie cosa tenere prima del salvataggio.
+    @Published var selecting = false
+    @Published var selection: Set<UUID> = []
+
     let fm = FileManager.default
 
     var documentsDir: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
@@ -77,6 +81,8 @@ final class DownloadManager: ObservableObject {
         warningText = nil
         lastSaveMessage = nil
         files = []
+        selecting = false
+        selection = []
         progress = nil
         statusText = "Analizzo il link…"
 
@@ -158,9 +164,22 @@ final class DownloadManager: ObservableObject {
                     }
                 }
             }
-            statusText = files.count == 1 ? "Fatto! 1 file scaricato." : "Fatto! \(files.count) file scaricati."
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            if autoSave { await saveAll() }
+            let selectable = files.filter { !$0.saved && $0.kind != .other }
+            if selectable.count > 1 {
+                // Post multi-contenuto: tutto selezionato, l'utente toglie quello che non vuole
+                selection = Set(selectable.map(\.id))
+                selecting = true
+                let photos = files.filter { $0.kind == .image }.count
+                let videos = files.filter { $0.kind == .video }.count
+                var parts: [String] = []
+                if photos > 0 { parts.append(photos == 1 ? "1 foto" : "\(photos) foto") }
+                if videos > 0 { parts.append(videos == 1 ? "1 video" : "\(videos) video") }
+                statusText = "Post con \(parts.joined(separator: " e ")): scegli cosa tenere."
+            } else {
+                statusText = files.count == 1 ? "Fatto! 1 file scaricato." : "Fatto! \(files.count) file scaricati."
+                if autoSave { await saveAll() }
+            }
         } else {
             statusText = ""
             errorText = r["error"] as? String ?? "Errore sconosciuto"
@@ -201,6 +220,48 @@ final class DownloadManager: ObservableObject {
         }
     }
 
+    // MARK: - Selezione (post multi-contenuto)
+
+    func toggleSelection(_ file: MediaFile) {
+        guard file.kind != .other, !file.saved else { return }
+        if selection.contains(file.id) { selection.remove(file.id) } else { selection.insert(file.id) }
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    var allSelected: Bool {
+        let ids = files.filter { !$0.saved && $0.kind != .other }.map(\.id)
+        return !ids.isEmpty && ids.allSatisfy { selection.contains($0) }
+    }
+
+    func selectAll(_ on: Bool) {
+        selection = on ? Set(files.filter { !$0.saved && $0.kind != .other }.map(\.id)) : []
+    }
+
+    /// Tiene i contenuti scelti (salvandoli in Foto se il salvataggio automatico è attivo)
+    /// ed elimina dall'app quelli non selezionati.
+    func confirmSelection() async {
+        let discarded = files.filter { !selection.contains($0.id) && !$0.saved }
+        for f in discarded { delete(f) }
+        selecting = false
+        selection = []
+        guard !files.isEmpty else { statusText = ""; return }
+        statusText = files.count == 1 ? "Fatto! 1 file tenuto." : "Fatto! \(files.count) file tenuti."
+        if autoSave { await saveAll() }
+    }
+
+    var autoSaveEnabled: Bool { autoSave }
+
+    /// Elimina tutti i file scaricati dall'app (le copie in Foto restano).
+    func deleteAll() {
+        clearDownloads()
+        withAnimation {
+            selecting = false
+            selection = []
+            warningText = nil
+            lastSaveMessage = nil
+        }
+    }
+
     /// Elimina il file dall'app (non tocca le copie già salvate in Foto).
     func delete(_ file: MediaFile) {
         try? fm.removeItem(at: file.url)
@@ -209,8 +270,10 @@ final class DownloadManager: ObservableObject {
            (try? fm.contentsOfDirectory(atPath: folder.path))?.isEmpty ?? false {
             try? fm.removeItem(at: folder)
         }
+        selection.remove(file.id)
         withAnimation { files.removeAll { $0.id == file.id } }
         if files.isEmpty {
+            selecting = false
             statusText = ""
             warningText = nil
             lastSaveMessage = nil
@@ -245,7 +308,7 @@ final class DownloadManager: ObservableObject {
     func clearDownloads() {
         try? fm.removeItem(at: downloadsDir)
         try? fm.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
-        files = []
+        withAnimation { files = [] }
         statusText = ""
     }
 }

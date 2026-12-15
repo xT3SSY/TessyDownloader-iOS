@@ -5,12 +5,15 @@ import SwiftUI
 struct ResultsView: View {
     @EnvironmentObject var manager: DownloadManager
     @State private var preview: MediaFile?
+    @State private var confirmDeleteAll = false
 
     private let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if manager.files.contains(where: { !$0.saved && $0.kind != .other }) {
+            if manager.selecting {
+                selectionBar
+            } else if manager.files.contains(where: { !$0.saved && $0.kind != .other }) {
                 Button {
                     Task { await manager.saveAll() }
                 } label: {
@@ -24,13 +27,125 @@ struct ResultsView: View {
                     tile(file)
                 }
             }
+
+            deleteAllButton
+                .padding(.top, 8)
+        }
+        .confirmationDialog(
+            "Eliminare tutti i file scaricati dall'app?",
+            isPresented: $confirmDeleteAll,
+            titleVisibility: .visible
+        ) {
+            Button("Elimina tutto", role: .destructive) { manager.deleteAll() }
+            Button("Annulla", role: .cancel) {}
+        } message: {
+            Text("Le copie già salvate in Foto non vengono toccate.")
         }
         .sheet(item: $preview) { file in
             PreviewSheet(file: file)
         }
     }
 
+    // MARK: - Selezione multi-contenuto
+
+    private var selectionBar: some View {
+        let n = manager.selection.count
+        return VStack(spacing: 10) {
+            HStack {
+                Label("\(n) di \(manager.files.filter { !$0.saved && $0.kind != .other }.count) selezionati",
+                      systemImage: "checkmark.circle")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button(manager.allSelected ? "Nessuno" : "Tutti") {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) { manager.selectAll(!manager.allSelected) }
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.amber)
+            }
+            Button {
+                Task { await manager.confirmSelection() }
+            } label: {
+                Label(
+                    manager.autoSaveEnabled
+                        ? (n == 1 ? "Salva 1 elemento in Foto" : "Salva \(n) elementi in Foto")
+                        : (n == 1 ? "Tieni 1 elemento" : "Tieni \(n) elementi"),
+                    systemImage: "square.and.arrow.down.fill"
+                )
+            }
+            .buttonStyle(AmberButtonStyle())
+            .disabled(n == 0)
+            .opacity(n == 0 ? 0.5 : 1)
+            Text("Tocca un'anteprima per selezionarla o deselezionarla. Tieni premuto per vederla.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(14)
+        .glassCard(18)
+    }
+
+    private var deleteAllButton: some View {
+        Button(role: .destructive) {
+            confirmDeleteAll = true
+        } label: {
+            Label("Elimina tutto", systemImage: "trash.fill")
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .foregroundColor(.red)
+                .background(Color.red.opacity(0.12), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.red.opacity(0.45), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
     private func tile(_ file: MediaFile) -> some View {
+        Group {
+            if manager.selecting {
+                selectableTile(file)
+            } else {
+                normalTile(file)
+            }
+        }
+    }
+
+    private func selectableTile(_ file: MediaFile) -> some View {
+        let on = manager.selection.contains(file.id)
+        return ThumbnailView(file: file)
+            .frame(height: 240)
+            .frame(maxWidth: .infinity)
+            .clipped()
+            .overlay {
+                if file.kind == .video {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 38))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .shadow(radius: 6)
+                }
+            }
+            .overlay(Color.black.opacity(on ? 0 : 0.55))
+            .overlay(alignment: .topTrailing) {
+                Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(on ? Color.black : Color.white, on ? Theme.amber : Color.white)
+                    .background(Circle().fill(Color.black.opacity(on ? 0 : 0.25)))
+                    .shadow(color: .black.opacity(0.5), radius: 4)
+                    .padding(10)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(on ? Theme.amber : Theme.glassStroke, lineWidth: on ? 3 : 1)
+            )
+            .scaleEffect(on ? 1 : 0.96)
+            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: on)
+            .contentShape(Rectangle())
+            .onTapGesture { manager.toggleSelection(file) }
+            .onLongPressGesture { preview = file }
+            .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private func normalTile(_ file: MediaFile) -> some View {
         ZStack(alignment: .topTrailing) {
             tileBody(file)
 
