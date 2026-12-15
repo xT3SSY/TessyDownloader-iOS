@@ -10,6 +10,8 @@ import shutil
 import sys
 import threading
 import traceback
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -108,6 +110,45 @@ def progress(_arg=""):
 def _extract_url(text):
     m = re.search(r"https?://\S+", text or "")
     return m.group(0).rstrip(").,;!?\"'") if m else None
+
+
+_SHARE_RE = re.compile(r"https?://(?:www\.)?(?:instagram\.com/share/|vm\.tiktok\.com/|vt\.tiktok\.com/|pin\.it/)", re.I)
+_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 "
+       "(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _resolve_share(url):
+    """I link "Condividi" (instagram.com/share/…, vm.tiktok.com/…) sono redirect: li risolvo
+    nel link vero (es. instagram.com/p/CODICE/) così yt-dlp/gallery-dl li riconoscono."""
+    if not _SHARE_RE.match(url):
+        return url
+    current = url
+    opener = urllib.request.build_opener(_NoRedirect)
+    for _ in range(5):
+        req = urllib.request.Request(current, headers={"User-Agent": _UA})
+        try:
+            opener.open(req, timeout=20).close()
+            break
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location")
+            if e.code in (301, 302, 303, 307, 308) and loc:
+                current = urllib.parse.urljoin(current, loc)
+                if not _SHARE_RE.match(current):
+                    break
+            else:
+                break
+        except Exception:  # noqa: BLE001
+            return url
+    if "instagram.com/" in current:
+        current = current.split("?")[0]  # tolgo i parametri di tracciamento
+    if "/accounts/login" in current:
+        return url
+    return current
 
 
 def _collect(folder):
@@ -228,6 +269,64 @@ def _is_mpegts(path):
         return False
 
 
+def _img_score(u):
+    """Le immagini Instagram arrivano in più misure: preferisco l'originale, poi la più grande non ritagliata."""
+    m = re.search(r"stp=([^&]+)", u)
+    if not m:
+        return 5000
+    stp = m.group(1)
+    size = re.search(r"_([ps])(\d+)x(\d+)", stp)
+    if not size:
+        return 10000  # nessun limite di misura = originale
+    score = int(size.group(2))
+    if size.group(1) == "s" or re.match(r"c\d", stp):
+        score -= 500  # versione quadrata/ritagliata
+    return score
+
+
+def _ytdlp_images(url, out, cookies):
+    """Post con foto (anche caroselli): yt-dlp vede le immagini ma non le scarica; le prendo io."""
+    import yt_dlp
+
+    _set_state("Scarico le foto…", None)
+    opts = {"quiet": True, "no_warnings": True, "no_color": True}
+    if cookies:
+        opts["cookiefile"] = cookies
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False, process=False)
+        headers = dict(ydl.params.get("http_headers") or {})
+    entries = list(info.get("entries") or [info]) if info else []
+    have = {os.path.basename(p).split(".")[0] for p in _collect(out)}
+    n = 0
+    for i, e in enumerate(entries, 1):
+        if not e or e.get("formats"):
+            continue  # è un video: lo scarica già yt-dlp
+        thumbs = [t.get("url") for t in (e.get("thumbnails") or []) if t.get("url")]
+        if not thumbs:
+            continue
+        best = max(thumbs, key=_img_score)
+        name = f"{info.get('extractor_key') or 'img'}_{e.get('id') or i}"
+        if name in have:
+            continue
+        ext = ".png" if ".png" in best.split("?")[0] else ".webp" if ".webp" in best.split("?")[0] else ".jpg"
+        req = urllib.request.Request(best, headers={**headers, "User-Agent": _UA})
+        with urllib.request.urlopen(req, timeout=60) as r, open(os.path.join(out, f"{i:02d}_{name}{ext}"), "wb") as f:
+            shutil.copyfileobj(r, f)
+        n += 1
+        _set_state(f"Scarico le foto… ({n})", None)
+    if not n and not _collect(out):
+        raise RuntimeError("nessuna foto trovata")
+
+
+def _instagram_public(url, out, cookies):
+    """Senza login: video con yt-dlp + foto dai dati che yt-dlp vede."""
+    try:
+        _ytdlp(url, out, cookies)
+    except BaseException:  # noqa: BLE001
+        traceback.print_exc()
+    _ytdlp_images(url, out, cookies)
+
+
 def _gallerydl(url, out, cookies):
     from gallery_dl import config, job
 
@@ -287,12 +386,20 @@ def _order(url):
         or ("flickr.com" in u)
     )
     a, b = ("yt-dlp", _ytdlp), ("gallery-dl", _gallerydl)
+    if "instagram.com/p/" in u:
+        # gallery-dl è il migliore per i caroselli ma vuole il login; altrimenti foto + video "pubblici"
+        return (b, ("instagram", _instagram_public))
+    if "instagram.com/" in u:
+        return (a, b, ("instagram foto", _ytdlp_images))
     return (b, a) if gallery_first else (a, b)
 
 
-def _friendly(errors):
+def _friendly(errors, url=""):
     text = " | ".join(errors)
     low = text.lower()
+    if "instagram.com" in url and ("codice 4" in low or "empty media" in low or "nessun" in low):
+        return ("Instagram non ha mostrato questo contenuto senza accesso. Vai in Impostazioni › "
+                "Accedi a Instagram, fai il login e riprova.\n\nDettagli: " + text[:400])
     if "login" in low or "log in" in low or "cookies" in low or "private" in low or "401" in low:
         return ("Questo contenuto richiede l'accesso. Vai in Impostazioni › Accedi "
                 "e fai il login al sito, poi riprova.\n\nDettagli: " + text[:400])
@@ -307,6 +414,8 @@ def download(arg):
         url = _extract_url(a.get("url", ""))
         if not url:
             return _err("Non ho trovato nessun link nel testo incollato.")
+        _set_state("Apro il link…", None)
+        url = _resolve_share(url)
         cookies = a.get("cookies") or None
         if cookies and not os.path.exists(cookies):
             cookies = None
@@ -340,7 +449,7 @@ def download(arg):
 
         shutil.rmtree(out, ignore_errors=True)
         _set_state("", None)
-        return _err(_friendly(errors))
+        return _err(_friendly(errors, url))
     except BaseException as e:  # noqa: BLE001
         traceback.print_exc()
         _set_state("", None)
