@@ -1,0 +1,80 @@
+name: Build TessyDownloader iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      PY_TAG: "3.14-b15"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Fetch Python for iOS
+        run: bash scripts/fetch_python.sh
+
+      - name: Install Python packages (pure Python)
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install \
+            --target build_py/site-packages \
+            --only-binary=:all: \
+            --platform any \
+            --python-version "${PY_TAG%%-*}" \
+            --implementation py \
+            --no-compile \
+            -r requirements-ios.txt
+          ls build_py/site-packages
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Unsigned App
+        run: |
+          xcodebuild -project TessyDownloader.xcodeproj \
+            -scheme TessyDownloader \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            BUILD_DIR=build clean build | tee xcodebuild.log | grep -E "error:|warning: .*PyBridge|BUILD" || true
+          test -d build/Release-iphoneos/TessyDownloader.app || { grep -B2 -A8 "error:" xcodebuild.log | head -150; exit 1; }
+
+      - name: Bundle Python into the app
+        run: |
+          bash scripts/bundle_python.sh \
+            build/Release-iphoneos/TessyDownloader.app \
+            Support/Python.xcframework \
+            build_py/site-packages \
+            python
+
+      - name: Package IPA
+        run: |
+          APP=build/Release-iphoneos/TessyDownloader.app
+          rm -rf "$APP/_CodeSignature"
+          plutil -convert xml1 "$APP/Info.plist"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry TessyDownloader.ipa Payload
+          ls -lh TessyDownloader.ipa
+
+      - name: Upload TessyDownloader.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: TessyDownloader-iOS-IPA
+          path: TessyDownloader.ipa
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log

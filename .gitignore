@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+downloads/
+cookies.txt
+Support/
+build/
+build_py/
+Payload/
+*.ipa
+*.xcodeproj/
+xcodebuild.log
+.DS_Store
+pc-server/

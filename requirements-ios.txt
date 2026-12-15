@@ -1,0 +1,5 @@
+# Pacchetti Python inclusi nell'app (solo puro Python, niente parti compilate)
+yt-dlp
+gallery-dl
+requests
+certifi

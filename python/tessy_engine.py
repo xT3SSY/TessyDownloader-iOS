@@ -1,0 +1,314 @@
+"""Motore di download di TessyDownloader: gira dentro l'app iOS (Python incorporato).
+
+Swift chiama queste funzioni passando una stringa JSON e riceve una stringa JSON.
+"""
+
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import traceback
+import urllib.request
+import uuid
+
+STATE_LOCK = threading.Lock()
+STATE = {"text": "", "percent": None}
+DATA_DIR = None
+UPDATES_DIR = None
+
+MEDIA_EXT = {
+    ".mp4", ".mov", ".m4v", ".webm", ".mkv",
+    ".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif",
+    ".mp3", ".m4a",
+}
+VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif"}
+
+
+def _ok(**kw):
+    kw["ok"] = True
+    return json.dumps(kw)
+
+
+def _err(msg):
+    return json.dumps({"ok": False, "error": str(msg)})
+
+
+def _set_state(text=None, percent=None):
+    with STATE_LOCK:
+        if text is not None:
+            STATE["text"] = text
+        STATE["percent"] = percent
+
+
+# --------------------------------------------------------------------------- setup
+
+def setup(arg):
+    global DATA_DIR, UPDATES_DIR
+    try:
+        a = json.loads(arg)
+        DATA_DIR = a["data"]
+        UPDATES_DIR = os.path.join(DATA_DIR, "py_updates")
+        os.makedirs(UPDATES_DIR, exist_ok=True)
+        cache = a.get("cache") or os.path.join(DATA_DIR, "cache")
+        os.makedirs(cache, exist_ok=True)
+        os.environ["XDG_CACHE_HOME"] = cache
+        os.environ["XDG_CONFIG_HOME"] = os.path.join(DATA_DIR, "config")
+
+        # versioni aggiornate scaricate dall'app hanno la precedenza su quelle incluse
+        for name in ("gallery_dl.whl", "yt_dlp.whl"):
+            p = os.path.join(UPDATES_DIR, name)
+            if os.path.exists(p):
+                sys.path.insert(0, p)
+
+        try:
+            import certifi
+
+            os.environ["SSL_CERT_FILE"] = certifi.where()
+        except Exception:  # noqa: BLE001
+            pass
+        return _ok(versions=_versions())
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        return _err(f"Avvio motore fallito: {e}")
+
+
+def _versions():
+    out = {"python": sys.version.split()[0]}
+    try:
+        from yt_dlp.version import __version__ as v
+
+        out["yt-dlp"] = v
+    except Exception as e:  # noqa: BLE001
+        out["yt-dlp"] = f"errore: {e}"
+    try:
+        from gallery_dl.version import __version__ as v
+
+        out["gallery-dl"] = v
+    except Exception as e:  # noqa: BLE001
+        out["gallery-dl"] = f"errore: {e}"
+    return out
+
+
+def versions(_arg=""):
+    return _ok(versions=_versions())
+
+
+def progress(_arg=""):
+    with STATE_LOCK:
+        return json.dumps(dict(STATE))
+
+
+# --------------------------------------------------------------------------- download
+
+def _extract_url(text):
+    m = re.search(r"https?://\S+", text or "")
+    return m.group(0).rstrip(").,;!?\"'") if m else None
+
+
+def _collect(folder):
+    found = []
+    for root, _dirs, files in os.walk(folder):
+        for f in files:
+            if os.path.splitext(f)[1].lower() in MEDIA_EXT and not f.endswith(".part"):
+                found.append(os.path.join(root, f))
+    return sorted(found)
+
+
+def _kind(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in VIDEO_EXT:
+        return "video"
+    if ext in IMAGE_EXT:
+        return "image"
+    return "other"
+
+
+def _ytdlp(url, out, cookies):
+    import yt_dlp
+
+    def hook(d):
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            done = d.get("downloaded_bytes") or 0
+            pct = (done / total) if total else None
+            _set_state("Scarico il video…", pct)
+        elif d.get("status") == "finished":
+            _set_state("Quasi fatto…", 1.0)
+
+    opts = {
+        "outtmpl": os.path.join(out, "%(extractor_key)s_%(id)s.%(ext)s"),
+        # Non c'è ffmpeg: se esiste un file unico audio+video H.264 lo prendo, altrimenti
+        # scarico video (H.264 mp4) e audio (m4a) separati e l'app li unisce con AVFoundation.
+        "format": (
+            "bv*[vcodec^=avc1][ext=mp4][height<=1080]+ba[ext=m4a]"
+            "/best[vcodec^=avc1][acodec!=none]"
+            "/best[ext=mp4][vcodec!=none][acodec!=none]"
+            "/bv*[ext=mp4]+ba[ext=m4a]"
+            "/best[vcodec!=none][acodec!=none]"
+            "/b*"
+        ),
+        "allow_multiple_audio_streams": False,
+        # permette di scaricare video e audio separati anche senza ffmpeg
+        "ignoreerrors": "only_download",
+        # su iOS ffmpeg non esiste: lo dico esplicitamente così yt-dlp non prova a cercarlo
+        "ffmpeg_location": os.path.join(DATA_DIR or out, "no-ffmpeg"),
+        "noplaylist": False,
+        "playlistend": 30,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "no_color": True,
+        "restrictfilenames": True,
+        "fixup": "never",
+        "socket_timeout": 30,
+        "retries": 3,
+        "progress_hooks": [hook],
+    }
+    if cookies:
+        opts["cookiefile"] = cookies
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.download([url])
+
+
+def _gallerydl(url, out, cookies):
+    from gallery_dl import config, job
+
+    _set_state("Scarico le immagini…", None)
+    config.clear()
+    config.set((), "base-directory", out)
+    config.set((), "directory", [])
+    config.set(("output",), "mode", "null")
+    config.set(("output",), "progress", False)
+    config.set(("extractor",), "image-range", "1-50")
+    if cookies:
+        config.set(("extractor",), "cookies", cookies)
+    status = job.DownloadJob(url).run()
+    if status and not _collect(out):
+        raise RuntimeError(f"gallery-dl non ha trovato contenuti (codice {status})")
+
+
+_SPLIT = re.compile(r"^(?P<base>.+)\.f[^.]+\.(?P<ext>[^.]+)$")
+
+
+def _describe(files):
+    """Raggruppa le coppie video+audio separate (nome.fXXX.mp4 + nome.fYYY.m4a) da unire nell'app."""
+    groups = {}
+    result = []
+    for p in files:
+        m = _SPLIT.match(p)
+        if m:
+            groups.setdefault(m.group("base"), []).append(p)
+        else:
+            result.append({"path": p, "kind": _kind(p)})
+    for base, parts in groups.items():
+        audio = [p for p in parts if p.lower().endswith((".m4a", ".mp3", ".aac"))]
+        video = [p for p in parts if _kind(p) == "video"]
+        if video and audio:
+            result.append({"path": video[0], "audio": audio[0], "merged": base + ".mp4", "kind": "video"})
+        else:
+            result.extend({"path": p, "kind": _kind(p)} for p in parts)
+    return sorted(result, key=lambda d: d["path"])
+
+
+def _order(url):
+    """Per i post con foto/caroselli gallery-dl è migliore; per i video yt-dlp."""
+    u = url.lower()
+    gallery_first = (
+        ("instagram.com/p/" in u)
+        or ("tiktok.com" in u and "/photo/" in u)
+        or ("pinterest." in u)
+        or ("pin.it/" in u)
+        or ("imgur.com" in u)
+        or ("flickr.com" in u)
+    )
+    a, b = ("yt-dlp", _ytdlp), ("gallery-dl", _gallerydl)
+    return (b, a) if gallery_first else (a, b)
+
+
+def _friendly(errors):
+    text = " | ".join(errors)
+    low = text.lower()
+    if "login" in low or "log in" in low or "cookies" in low or "private" in low or "401" in low:
+        return ("Questo contenuto richiede l'accesso. Vai in Impostazioni › Accedi "
+                "e fai il login al sito, poi riprova.\n\nDettagli: " + text[:400])
+    if "unsupported url" in low:
+        return "Questo sito non è supportato.\n\nDettagli: " + text[:400]
+    return text[:800] or "Nessun file trovato a questo link."
+
+
+def download(arg):
+    try:
+        a = json.loads(arg)
+        url = _extract_url(a.get("url", ""))
+        if not url:
+            return _err("Non ho trovato nessun link nel testo incollato.")
+        cookies = a.get("cookies") or None
+        if cookies and not os.path.exists(cookies):
+            cookies = None
+
+        out = os.path.join(a["out"], uuid.uuid4().hex[:10])
+        os.makedirs(out, exist_ok=True)
+        errors = []
+        for name, fn in _order(url):
+            _set_state("Analizzo il link…", None)
+            try:
+                fn(url, out, cookies)
+                if not _collect(out):
+                    errors.append(f"{name}: nessun file scaricato")
+            except BaseException as e:  # noqa: BLE001  (anche SystemExit)
+                traceback.print_exc()
+                text = str(e)
+                if not text or text == "None":
+                    text = "link non riconosciuto" if type(e).__name__ == "NoExtractorError" else type(e).__name__
+                errors.append(f"{name}: {text}")
+            files = _collect(out)
+            if files:
+                _set_state("", None)
+                return _ok(files=_describe(files))
+            shutil.rmtree(out, ignore_errors=True)
+            os.makedirs(out, exist_ok=True)
+
+        shutil.rmtree(out, ignore_errors=True)
+        _set_state("", None)
+        return _err(_friendly(errors))
+    except BaseException as e:  # noqa: BLE001
+        traceback.print_exc()
+        _set_state("", None)
+        return _err(f"Errore interno: {e}")
+
+
+# --------------------------------------------------------------------------- aggiornamento
+
+def _latest_wheel(pkg):
+    with urllib.request.urlopen(f"https://pypi.org/pypi/{pkg}/json", timeout=30) as r:
+        data = json.load(r)
+    for f in data["urls"]:
+        if f["packagetype"] == "bdist_wheel" and f["filename"].endswith("-py3-none-any.whl"):
+            return data["info"]["version"], f["url"]
+    raise RuntimeError(f"Nessun pacchetto compatibile per {pkg}")
+
+
+def update(_arg=""):
+    """Scarica le ultime versioni di yt-dlp e gallery-dl (attive al prossimo avvio)."""
+    try:
+        got = {}
+        for pkg, fname in (("yt-dlp", "yt_dlp.whl"), ("gallery-dl", "gallery_dl.whl")):
+            ver, url = _latest_wheel(pkg)
+            tmp = os.path.join(UPDATES_DIR, fname + ".tmp")
+            with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as f:
+                shutil.copyfileobj(r, f)
+            os.replace(tmp, os.path.join(UPDATES_DIR, fname))
+            got[pkg] = ver
+        return _ok(updated=got)
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        return _err(f"Aggiornamento fallito: {e}")
+
+
+def reset_updates(_arg=""):
+    shutil.rmtree(UPDATES_DIR, ignore_errors=True)
+    os.makedirs(UPDATES_DIR, exist_ok=True)
+    return _ok()
