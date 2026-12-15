@@ -6,10 +6,11 @@
 # (Stessa logica di Python.xcframework/build/utils.sh, ma senza firma: la fa AltStore.)
 set -euo pipefail
 
-APP="$1"
-XCF="$2"
-SITE="$3"
-PYAPP="$4"
+abspath() { (cd "$1" && pwd); }
+APP="$(abspath "$1")"
+XCF="$(abspath "$2")"
+SITE="$(abspath "$3")"
+PYAPP="$(abspath "$4")"
 BUNDLE_ID="${BUNDLE_ID:-com.mattia.tessydownloader.ios}"
 SLICE="$XCF/ios-arm64"
 
