@@ -15,12 +15,8 @@ struct ResultsView: View {
                     Task { await manager.saveAll() }
                 } label: {
                     Label("Salva tutto in Foto", systemImage: "square.and.arrow.down.fill")
-                        .bold()
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Theme.gradient, in: Capsule())
-                        .foregroundStyle(.white)
                 }
+                .buttonStyle(AmberButtonStyle())
             }
 
             LazyVGrid(columns: columns, spacing: 12) {
@@ -35,6 +31,28 @@ struct ResultsView: View {
     }
 
     private func tile(_ file: MediaFile) -> some View {
+        ZStack(alignment: .topTrailing) {
+            tileBody(file)
+
+            // X rossa: elimina il file solo dall'app (le copie in Foto restano)
+            Button {
+                manager.delete(file)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .heavy))
+                    .foregroundColor(.white)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(Color.red))
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.45), radius: 6, x: 0, y: 3)
+            }
+            .buttonStyle(.plain)
+            .padding(8)
+            .accessibilityLabel("Elimina dall'app")
+        }
+    }
+
+    private func tileBody(_ file: MediaFile) -> some View {
         VStack(spacing: 0) {
             Button { preview = file } label: {
                 ThumbnailView(file: file)
@@ -49,7 +67,7 @@ struct ResultsView: View {
                                 .shadow(radius: 6)
                         }
                     }
-                    .overlay(alignment: .topTrailing) {
+                    .overlay(alignment: .topLeading) {
                         if file.saved {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(.white, .green)
@@ -71,9 +89,10 @@ struct ResultsView: View {
                     Image(systemName: "square.and.arrow.up").frame(maxWidth: .infinity, minHeight: 40)
                 }
             }
-            .background(Theme.card)
+            .background(.ultraThinMaterial)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.glassStroke, lineWidth: 1))
     }
 }
 
@@ -83,7 +102,7 @@ struct ThumbnailView: View {
 
     var body: some View {
         ZStack {
-            Color(white: 0.15)
+            Color.white.opacity(0.06)
             if let image {
                 Image(uiImage: image).resizable().scaledToFill()
             } else {

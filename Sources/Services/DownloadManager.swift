@@ -21,6 +21,7 @@ final class DownloadManager: ObservableObject {
     @Published var progress: Double?
     @Published var files: [MediaFile] = []
     @Published var errorText: String?
+    @Published var warningText: String?
     @Published var lastSaveMessage: String?
 
     let fm = FileManager.default
@@ -73,6 +74,7 @@ final class DownloadManager: ObservableObject {
 
         isWorking = true
         errorText = nil
+        warningText = nil
         lastSaveMessage = nil
         files = []
         progress = nil
@@ -121,12 +123,25 @@ final class DownloadManager: ObservableObject {
                         try? fm.removeItem(atPath: audio)
                         url = out
                     } catch {
-                        lastSaveMessage = "Audio non unito: \(error.localizedDescription)"
+                        warningText = "Non sono riuscito a unire audio e video: \(error.localizedDescription)"
                     }
                 }
                 result.append(MediaFile(url: url, kind: kind))
             }
             files = result
+
+            if let w = r["warning"] as? String, !w.isEmpty {
+                warningText = w
+            } else if warningText == nil {
+                for f in result where f.kind == .video {
+                    let audioOK = await VideoMerger.hasAudio(f.url)
+                    if !audioOK {
+                        warningText = "Questo video è stato scaricato senza audio (il sito non l'ha fornito). "
+                            + "Se è di Instagram/TikTok prova ad accedere in Impostazioni e riscaricare."
+                        break
+                    }
+                }
+            }
             statusText = files.count == 1 ? "Fatto! 1 file scaricato." : "Fatto! \(files.count) file scaricati."
             UINotificationFeedbackGenerator().notificationOccurred(.success)
             if autoSave { await saveAll() }
@@ -167,6 +182,22 @@ final class DownloadManager: ObservableObject {
             lastSaveMessage = ok > 0 ? "Salvato in Foto ✅" : nil
         } else {
             lastSaveMessage = (ok > 0 ? "\(ok) salvati. " : "") + (failures.first ?? "")
+        }
+    }
+
+    /// Elimina il file dall'app (non tocca le copie già salvate in Foto).
+    func delete(_ file: MediaFile) {
+        try? fm.removeItem(at: file.url)
+        let folder = file.url.deletingLastPathComponent()
+        if folder.deletingLastPathComponent().standardizedFileURL == downloadsDir.standardizedFileURL,
+           (try? fm.contentsOfDirectory(atPath: folder.path))?.isEmpty ?? false {
+            try? fm.removeItem(at: folder)
+        }
+        withAnimation { files.removeAll { $0.id == file.id } }
+        if files.isEmpty {
+            statusText = ""
+            warningText = nil
+            lastSaveMessage = nil
         }
     }
 

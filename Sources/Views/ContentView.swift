@@ -28,7 +28,7 @@ struct ContentView: View {
                 .padding(.bottom, 40)
             }
             .scrollDismissesKeyboard(.interactively)
-            .background(Color.black.ignoresSafeArea())
+            .background(Theme.background.ignoresSafeArea())
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { showSettings = true } label: { Image(systemName: "gearshape.fill") }
@@ -70,6 +70,7 @@ struct ContentView: View {
                 .focused($fieldFocused)
                 .padding(14)
                 .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
                 .overlay(alignment: .trailing) {
                     if !link.isEmpty {
                         Button { link = "" } label: {
@@ -89,25 +90,22 @@ struct ContentView: View {
                 }
                 .labelStyle(.titleAndIcon)
                 .buttonBorderShape(.capsule)
-                .tint(Color(white: 0.25))
+                .tint(Color.white.opacity(0.18))
                 .frame(maxWidth: .infinity)
 
                 Button(action: startDownload) {
                     HStack {
-                        if manager.isWorking { ProgressView().tint(.white) }
-                        Text(manager.isWorking ? "Scarico…" : "Scarica").bold()
+                        if manager.isWorking { ProgressView().tint(.black) }
+                        Text(manager.isWorking ? "Scarico…" : "Scarica")
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(Theme.gradient, in: Capsule())
-                    .foregroundStyle(.white)
                 }
+                .buttonStyle(AmberButtonStyle())
                 .disabled(manager.isWorking || link.trimmingCharacters(in: .whitespaces).isEmpty)
                 .opacity(link.isEmpty ? 0.5 : 1)
             }
         }
         .padding(14)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 22))
+        .glassCard()
     }
 
     private var clipboardBanner: some View {
@@ -126,7 +124,7 @@ struct ContentView: View {
             .buttonBorderShape(.capsule)
         }
         .padding(12)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
+        .glassCard(16)
     }
 
     @ViewBuilder
@@ -144,9 +142,9 @@ struct ContentView: View {
                 Text(manager.statusText).font(.subheadline).foregroundStyle(.secondary)
                 if manager.isWorking {
                     if let p = manager.progress {
-                        ProgressView(value: p).tint(Theme.accent2)
+                        ProgressView(value: p).tint(Theme.amber)
                     } else {
-                        ProgressView().progressViewStyle(.linear).tint(Theme.accent2)
+                        ProgressView().progressViewStyle(.linear).tint(Theme.amber)
                     }
                 }
             }
@@ -158,6 +156,14 @@ struct ContentView: View {
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+        }
+        if let warn = manager.warningText {
+            Label {
+                Text(warn).font(.callout)
+            } icon: { Image(systemName: "speaker.slash.fill").foregroundStyle(Theme.amber) }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.amber.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
         }
         if let msg = manager.lastSaveMessage {
             Text(msg).font(.subheadline).foregroundStyle(.secondary)

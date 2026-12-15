@@ -9,6 +9,11 @@ enum VideoMerger {
         var errorDescription: String? { message }
     }
 
+    static func hasAudio(_ url: URL) async -> Bool {
+        let tracks = try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio)
+        return !(tracks ?? []).isEmpty
+    }
+
     static func merge(video: URL, audio: URL, output: URL) async throws {
         let videoAsset = AVURLAsset(url: video)
         let audioAsset = AVURLAsset(url: audio)

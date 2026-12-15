@@ -15,6 +15,8 @@ import uuid
 
 STATE_LOCK = threading.Lock()
 STATE = {"text": "", "percent": None}
+WARNINGS = []
+PAIRS = {}  # video_path -> (audio_path, merged_path)
 DATA_DIR = None
 UPDATES_DIR = None
 
@@ -143,7 +145,8 @@ def _ytdlp(url, out, cookies):
         # Non c'è ffmpeg: se esiste un file unico audio+video H.264 lo prendo, altrimenti
         # scarico video (H.264 mp4) e audio (m4a) separati e l'app li unisce con AVFoundation.
         "format": (
-            "bv*[vcodec^=avc1][ext=mp4][height<=1080]+ba[ext=m4a]"
+            "bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]"
+            "/bv*[vcodec^=avc1][ext=mp4][height<=1080]+ba[ext=m4a]"
             "/best[vcodec^=avc1][acodec!=none]"
             "/best[ext=mp4][vcodec!=none][acodec!=none]"
             "/bv*[ext=mp4]+ba[ext=m4a]"
@@ -170,7 +173,38 @@ def _ytdlp(url, out, cookies):
     if cookies:
         opts["cookiefile"] = cookies
     with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+        info = ydl.extract_info(url, download=True)
+    if info:
+        _record_pairs(info)
+    if info and _without_audio(info):
+        WARNINGS.append(
+            "Il sito ha fornito il video senza audio. Su Instagram succede se non sei "
+            "collegato: vai in Impostazioni › Accedi a Instagram e riscarica."
+        )
+
+
+def _record_pairs(info):
+    """Ricorda quali file sono video-senza-audio + audio da unire (yt-dlp li scarica separati senza ffmpeg)."""
+    for e in [e for e in (info.get("entries") or [info]) if e]:
+        req = e.get("requested_formats") or []
+        if len(req) < 2:
+            continue
+        video = next((f for f in req if f.get("vcodec") not in (None, "none") and f.get("filepath")), None)
+        audio = next((f for f in req if f.get("vcodec") == "none" and f.get("filepath")), None)
+        if video and audio:
+            base = os.path.splitext(video["filepath"])[0]
+            base = re.sub(r"\.f[^.]+$", "", base)
+            PAIRS[os.path.abspath(video["filepath"])] = (os.path.abspath(audio["filepath"]), base + ".mp4")
+
+
+def _without_audio(info):
+    """True se nessuno dei formati scelti contiene audio."""
+    entries = [e for e in (info.get("entries") or [info]) if e]
+    for e in entries:
+        chosen = e.get("requested_formats") or [e]
+        if all(f.get("acodec") == "none" for f in chosen):
+            return True
+    return False
 
 
 def _gallerydl(url, out, cookies):
@@ -197,7 +231,14 @@ def _describe(files):
     """Raggruppa le coppie video+audio separate (nome.fXXX.mp4 + nome.fYYY.m4a) da unire nell'app."""
     groups = {}
     result = []
+    used = set()
+    for v, (a, merged) in PAIRS.items():
+        if v in files and a in files:
+            result.append({"path": v, "audio": a, "merged": merged, "kind": "video"})
+            used.update((v, a))
     for p in files:
+        if p in used:
+            continue
         m = _SPLIT.match(p)
         if m:
             groups.setdefault(m.group("base"), []).append(p)
@@ -252,6 +293,8 @@ def download(arg):
         out = os.path.join(a["out"], uuid.uuid4().hex[:10])
         os.makedirs(out, exist_ok=True)
         errors = []
+        WARNINGS.clear()
+        PAIRS.clear()
         for name, fn in _order(url):
             _set_state("Analizzo il link…", None)
             try:
@@ -267,7 +310,7 @@ def download(arg):
             files = _collect(out)
             if files:
                 _set_state("", None)
-                return _ok(files=_describe(files))
+                return _ok(files=_describe(files), warning=" ".join(WARNINGS))
             shutil.rmtree(out, ignore_errors=True)
             os.makedirs(out, exist_ok=True)
 
