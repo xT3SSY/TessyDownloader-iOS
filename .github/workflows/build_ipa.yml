@@ -55,7 +55,10 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             BUILD_DIR=build clean build | tee xcodebuild.log | grep -E "error:|warning: .*PyBridge|BUILD" || true
-          test -d build/Release-iphoneos/TessyDownloader.app || { grep -B2 -A8 "error:" xcodebuild.log | head -150; exit 1; }
+          if ! grep -q "BUILD SUCCEEDED" xcodebuild.log; then
+            grep -A6 "error:" xcodebuild.log | head -200
+            exit 1
+          fi
 
       - name: Bundle Python into the app
         run: |

@@ -48,8 +48,11 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
-            (Text("Tessy").foregroundStyle(Theme.gradient) + Text("Downloader"))
-                .font(.system(size: 32, weight: .bold, design: .rounded))
+            HStack(spacing: 0) {
+                Text("Tessy").foregroundStyle(Theme.gradient)
+                Text("Downloader")
+            }
+            .font(.system(size: 32, weight: .bold, design: .rounded))
             Text("Incolla il link di un post, reel o video. Niente pubblicità.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
