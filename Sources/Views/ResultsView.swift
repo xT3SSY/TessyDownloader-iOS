@@ -135,7 +135,7 @@ struct ResultsView: View {
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(on ? Theme.amber : Theme.glassStroke, lineWidth: on ? 3 : 1)
+                    .strokeBorder(on ? AnyShapeStyle(Theme.amber) : AnyShapeStyle(Theme.glassStroke), lineWidth: on ? 3 : 1)
             )
             .scaleEffect(on ? 1 : 0.96)
             .animation(.spring(response: 0.3, dampingFraction: 0.8), value: on)
