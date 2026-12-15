@@ -169,8 +169,30 @@ def _kind(path):
     return "other"
 
 
+class _YtLog:
+    """Raccoglie gli errori di yt-dlp (con ignoreerrors non vengono sollevati)."""
+
+    def __init__(self):
+        self.errors = []
+
+    def debug(self, msg):
+        pass
+
+    info = debug
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        msg = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[\w-]+:\s*)?", "", str(msg))
+        msg = re.split(r";\s*please report|\s*See\s+https?://|\.\s*Use --cookies", msg)[0]
+        self.errors.append(msg.strip())
+
+
 def _ytdlp(url, out, cookies):
     import yt_dlp
+
+    log = _YtLog()
 
     def hook(d):
         if d.get("status") == "downloading":
@@ -212,11 +234,14 @@ def _ytdlp(url, out, cookies):
         "socket_timeout": 30,
         "retries": 3,
         "progress_hooks": [hook],
+        "logger": log,
     }
     if cookies:
         opts["cookiefile"] = cookies
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
+    if not _collect(out) and log.errors:
+        raise RuntimeError(log.errors[-1])
     if info:
         _record_pairs(info)
         for e in [e for e in (info.get("entries") or [info]) if e]:
@@ -327,6 +352,83 @@ def _instagram_public(url, out, cookies):
     _ytdlp_images(url, out, cookies)
 
 
+def _tiktok_direct(url, out, cookies):
+    """TikTok: la pagina mobile contiene già i link al video (H.264+AAC) o alle foto.
+    yt-dlp si presenta come browser desktop e TikTok gli risponde con il muro del login."""
+    import http.cookiejar
+
+    _set_state("Apro TikTok…", None)
+    jar = http.cookiejar.MozillaCookieJar()
+    if cookies:
+        try:
+            jar.load(cookies, ignore_discard=True, ignore_expires=True)
+        except Exception:  # noqa: BLE001
+            pass
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    page = opener.open(urllib.request.Request(url, headers={"User-Agent": _UA}), timeout=30)
+    html = page.read().decode("utf-8", "replace")
+    m = re.search(r'<script[^>]+id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', html, re.S)
+    if not m:
+        raise RuntimeError("TikTok non ha restituito i dati del video")
+    scope = json.loads(m.group(1)).get("__DEFAULT_SCOPE__", {})
+    detail = scope.get("webapp.reflow.video.detail") or scope.get("webapp.video-detail") or {}
+    item = (detail.get("itemInfo") or {}).get("itemStruct")
+    if not item:
+        code = detail.get("statusCode")
+        raise RuntimeError(f"TikTok: video non disponibile (codice {code})" if code else "TikTok: video non trovato")
+
+    vid = item.get("id") or uuid.uuid4().hex[:8]
+    headers = {"User-Agent": _UA, "Referer": "https://www.tiktok.com/"}
+
+    def fetch(link, path, label):
+        req = urllib.request.Request(link, headers=headers)
+        with opener.open(req, timeout=60) as r, open(path, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            while True:
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                _set_state(label, (done / total) if total else None)
+
+    images = ((item.get("imagePost") or {}).get("images")) or []
+    if images:
+        for i, img in enumerate(images, 1):
+            urls = ((img.get("imageURL") or {}).get("urlList")) or []
+            # preferisco jpeg (le altre sono spesso webp/heic)
+            urls = sorted(urls, key=lambda x: 0 if "jpeg" in x or ".jpg" in x else 1)
+            if urls:
+                ext = ".jpg" if ("jpeg" in urls[0] or ".jpg" in urls[0]) else ".webp" if "webp" in urls[0] else ".jpg"
+                fetch(urls[0], os.path.join(out, f"{i:02d}_TikTok_{vid}{ext}"), f"Scarico le foto… ({i}/{len(images)})")
+        return
+
+    video = item.get("video") or {}
+    candidates = []
+    # varianti di qualità: preferisco H.264 (Foto non accetta bytevc1/H.265 su tutti i dispositivi)
+    for b in video.get("bitrateInfo") or []:
+        codec = (b.get("CodecType") or "").lower()
+        links = ((b.get("PlayAddr") or {}).get("UrlList")) or []
+        if links and "h264" in codec:
+            candidates.append((b.get("Bitrate") or 0, links[0]))
+    candidates.sort(reverse=True)
+    links = [c[1] for c in candidates] + [video.get("playAddr"), video.get("downloadAddr")]
+    links = [u for u in links if u]
+    if not links:
+        raise RuntimeError("TikTok non ha fornito il link del video")
+    path = os.path.join(out, f"TikTok_{vid}.mp4")
+    last = None
+    for link in links:
+        try:
+            fetch(link, path, "Scarico il video…")
+            if os.path.getsize(path) > 10_000:
+                return
+        except Exception as e:  # noqa: BLE001
+            last = e
+    raise RuntimeError(f"download TikTok fallito: {last}")
+
+
 def _gallerydl(url, out, cookies):
     from gallery_dl import config, job
 
@@ -386,6 +488,8 @@ def _order(url):
         or ("flickr.com" in u)
     )
     a, b = ("yt-dlp", _ytdlp), ("gallery-dl", _gallerydl)
+    if "tiktok.com/" in u:
+        return (("tiktok", _tiktok_direct), a, b)
     if "instagram.com/p/" in u:
         # gallery-dl è il migliore per i caroselli ma vuole il login; altrimenti foto + video "pubblici"
         return (b, ("instagram", _instagram_public))
