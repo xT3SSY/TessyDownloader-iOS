@@ -144,15 +144,17 @@ def _ytdlp(url, out, cookies):
         "outtmpl": os.path.join(out, "%(extractor_key)s_%(id)s.%(ext)s"),
         # Non c'è ffmpeg: se esiste un file unico audio+video H.264 lo prendo, altrimenti
         # scarico video (H.264 mp4) e audio (m4a) separati e l'app li unisce con AVFoundation.
+        # Evito HLS/DASH a frammenti (m3u8): senza ffmpeg diventano file .mp4 "finti" (MPEG-TS)
+        # che iOS non apre. "b" = miglior file unico con audio+video (anche con codec sconosciuti).
         "format": (
-            "bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]"
-            "/bv*[vcodec^=avc1][ext=mp4][height<=1080]+ba[ext=m4a]"
-            "/best[vcodec^=avc1][acodec!=none]"
-            "/best[ext=mp4][vcodec!=none][acodec!=none]"
-            "/bv*[ext=mp4]+ba[ext=m4a]"
-            "/best[vcodec!=none][acodec!=none]"
-            "/b*"
+            "b[protocol^=http][protocol!*=dash]"
+            "/bv*[protocol^=http][protocol!*=dash]+ba[protocol^=http][protocol!*=dash]"
+            "/b[protocol!*=m3u8]"
+            "/bv*[protocol!*=m3u8]+ba[protocol!*=m3u8]"
+            "/b/bv*+ba"
         ),
+        # H.264 + AAC in MP4 (compatibili con Foto), al massimo 1080p
+        "format_sort": ["vcodec:h264", "acodec:aac", "ext:mp4:m4a", "res:1080", "proto"],
         "allow_multiple_audio_streams": False,
         # permette di scaricare video e audio separati anche senza ffmpeg
         "ignoreerrors": "only_download",
@@ -176,11 +178,20 @@ def _ytdlp(url, out, cookies):
         info = ydl.extract_info(url, download=True)
     if info:
         _record_pairs(info)
+        for e in [e for e in (info.get("entries") or [info]) if e]:
+            vc = next((f.get("vcodec") or "" for f in (e.get("requested_formats") or [e])
+                       if f.get("vcodec") not in (None, "none")), "")
+            if vc.startswith(("vp09", "vp9", "av01", "vp8")):
+                WARNINGS.append(f"Il sito offre solo video in formato {vc.split('.')[0].upper()}, che Foto non accetta.")
     if info and _without_audio(info):
-        WARNINGS.append(
-            "Il sito ha fornito il video senza audio. Su Instagram succede se non sei "
-            "collegato: vai in Impostazioni › Accedi a Instagram e riscarica."
-        )
+        site = (info.get("extractor_key") or info.get("extractor") or "").lower()
+        if "instagram" in site:
+            WARNINGS.append(
+                "Instagram ha fornito il video senza audio: succede se non sei collegato. "
+                "Vai in Impostazioni › Accedi a Instagram e riscarica."
+            )
+        else:
+            WARNINGS.append("Il sito ha fornito questo video senza audio.")
 
 
 def _record_pairs(info):
@@ -202,9 +213,19 @@ def _without_audio(info):
     entries = [e for e in (info.get("entries") or [info]) if e]
     for e in entries:
         chosen = e.get("requested_formats") or [e]
-        if all(f.get("acodec") == "none" for f in chosen):
+        if all(f.get("acodec") == "none" for f in chosen) and e.get("vcodec") != "none":
             return True
     return False
+
+
+def _is_mpegts(path):
+    """Un .mp4 che in realtà è MPEG-TS (da HLS senza ffmpeg): iOS non lo apre."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(377)
+        return len(head) > 376 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47
+    except OSError:
+        return False
 
 
 def _gallerydl(url, out, cookies):
@@ -308,6 +329,9 @@ def download(arg):
                     text = "link non riconosciuto" if type(e).__name__ == "NoExtractorError" else type(e).__name__
                 errors.append(f"{name}: {text}")
             files = _collect(out)
+            if any(_is_mpegts(p) for p in files if _kind(p) == "video"):
+                errors.append(f"{name}: il sito fornisce solo un flusso HLS che senza ffmpeg non è convertibile")
+                files = []
             if files:
                 _set_state("", None)
                 return _ok(files=_describe(files), warning=" ".join(WARNINGS))

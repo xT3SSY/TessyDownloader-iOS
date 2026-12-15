@@ -132,6 +132,22 @@ final class DownloadManager: ObservableObject {
 
             if let w = r["warning"] as? String, !w.isEmpty {
                 warningText = w
+            }
+            // Video che iOS non sa aprire: lo dico subito invece di salvare un file inutilizzabile
+            var unplayable: [MediaFile] = []
+            for f in result where f.kind == .video {
+                let ok = await VideoMerger.isPlayable(f.url)
+                if !ok { unplayable.append(f) }
+            }
+            if !unplayable.isEmpty {
+                let ext = unplayable[0].url.pathExtension
+                warningText = "Il video scaricato è in un formato che iPhone non riesce ad aprire (\(ext)). "
+                    + "Prova ad aggiornare i motori in Impostazioni o mandami il link per capire il problema."
+                files = result.map { f in
+                    var f = f
+                    if unplayable.contains(where: { $0.id == f.id }) { f.saved = true }  // non provare a salvarlo
+                    return f
+                }
             } else if warningText == nil {
                 for f in result where f.kind == .video {
                     let audioOK = await VideoMerger.hasAudio(f.url)

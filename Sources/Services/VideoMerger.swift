@@ -9,6 +9,14 @@ enum VideoMerger {
         var errorDescription: String? { message }
     }
 
+    /// true se iOS riesce a riprodurre il file (contenitore e codec supportati).
+    static func isPlayable(_ url: URL) async -> Bool {
+        let asset = AVURLAsset(url: url)
+        let playable = (try? await asset.load(.isPlayable)) ?? false
+        let video = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+        return playable && !video.isEmpty
+    }
+
     static func hasAudio(_ url: URL) async -> Bool {
         let tracks = try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio)
         return !(tracks ?? []).isEmpty
