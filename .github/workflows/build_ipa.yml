@@ -1,9 +1,16 @@
 name: Build TessyDownloader iOS IPA
 
+# Ogni push su main compila l'IPA con versione MARKETING_VERSION.<numero esecuzione>
+# (es. 1.6.14) e la pubblica in una Release. La sorgente AltStore nel repo TessyTV-iOS
+# legge le Release di questo repo e aggiunge da sola la nuova versione di TessyDL.
+
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
+
+permissions:
+  contents: write
 
 concurrency:
   group: build-ipa
@@ -16,6 +23,14 @@ jobs:
       PY_TAG: "3.14-b15"
     steps:
       - uses: actions/checkout@v4
+
+      - name: Versione
+        id: ver
+        run: |
+          BASE=$(grep -E '^\s*MARKETING_VERSION:' project.yml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=${BASE}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "build=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "Versione: ${BASE}.${GITHUB_RUN_NUMBER} (build ${GITHUB_RUN_NUMBER})"
 
       - name: Install XcodeGen (binario precompilato)
         run: |
@@ -54,6 +69,8 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
+            MARKETING_VERSION="${{ steps.ver.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build }}" \
             BUILD_DIR=build clean build | tee xcodebuild.log | grep -E "error:|warning: .*PyBridge|BUILD" || true
           if ! grep -q "BUILD SUCCEEDED" xcodebuild.log; then
             grep -A6 "error:" xcodebuild.log | head -200
@@ -77,12 +94,23 @@ jobs:
           cp -R "$APP" Payload/
           zip -qry TessyDownloader.ipa Payload
           ls -lh TessyDownloader.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
 
       - name: Upload TessyDownloader.ipa
         uses: actions/upload-artifact@v4
         with:
           name: TessyDownloader-iOS-IPA
           path: TessyDownloader.ipa
+
+      - name: Pubblica Release (letta dalla sorgente AltStore)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.ver.outputs.version }}"
+          git log -1 --pretty=%s > notes.txt
+          gh release create "$TAG" TessyDownloader.ipa \
+            --title "TessyDL ${{ steps.ver.outputs.version }}" \
+            --notes-file notes.txt
 
       - name: Upload build log on failure
         if: failure()

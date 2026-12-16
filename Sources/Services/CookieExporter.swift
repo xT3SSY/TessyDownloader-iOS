@@ -32,3 +32,57 @@ enum CookieExporter {
         try? FileManager.default.removeItem(at: cookiesFile)
     }
 }
+
+/// Riconosce a quali social sei collegato guardando i cookie di sessione salvati dalla WebView.
+enum LoginStatus {
+    /// Cookie che esiste solo quando l'accesso è completato.
+    static let markers: [String: (domains: [String], names: [String])] = [
+        "instagram": (["instagram.com"], ["sessionid"]),
+        "tiktok": (["tiktok.com"], ["sessionid", "sessionid_ss", "sid_tt"]),
+        "x": (["x.com", "twitter.com"], ["auth_token"]),
+        "facebook": (["facebook.com"], ["c_user"]),
+        "pinterest": (["pinterest.com", "pinterest.it"], ["_auth"]),
+    ]
+
+    static func matches(_ cookie: HTTPCookie, site: String) -> Bool {
+        guard let m = markers[site] else { return false }
+        let domain = cookie.domain.lowercased()
+        guard m.domains.contains(where: { domain == $0 || domain.hasSuffix("." + $0) }) else { return false }
+        guard m.names.contains(cookie.name), !cookie.value.isEmpty, cookie.value != "0", cookie.value != "\"\"" else {
+            return false
+        }
+        if let exp = cookie.expiresDate, exp < Date() { return false }
+        return true
+    }
+
+    @MainActor
+    static func connectedSites() async -> Set<String> {
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        var result = Set<String>()
+        for site in markers.keys where cookies.contains(where: { matches($0, site: site) }) {
+            result.insert(site)
+        }
+        return result
+    }
+
+    /// Esce da un solo social cancellando cookie e dati dei suoi domini.
+    @MainActor
+    static func logout(site: String, cookiesFile: URL) async {
+        guard let m = markers[site] else { return }
+        let store = WKWebsiteDataStore.default()
+        for c in await store.httpCookieStore.allCookies() {
+            let d = c.domain.lowercased()
+            if m.domains.contains(where: { d == $0 || d.hasSuffix("." + $0) }) {
+                await store.httpCookieStore.deleteCookie(c)
+            }
+        }
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        let records = await store.dataRecords(ofTypes: types)
+        let mine = records.filter { r in
+            let name = r.displayName.lowercased()
+            return m.domains.contains(where: { name == $0 || name.hasSuffix("." + $0) })
+        }
+        await store.removeData(ofTypes: types, for: mine)
+        await CookieExporter.export(to: cookiesFile)
+    }
+}

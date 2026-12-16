@@ -25,6 +25,7 @@ struct SettingsView: View {
     @State private var message: String?
     @State private var confirmLogout = false
     @State private var sizeText = ""
+    @State private var connected: Set<String> = []
 
     var body: some View {
         NavigationStack {
@@ -37,13 +38,13 @@ struct SettingsView: View {
 
                 Section {
                     ForEach(loginSites) { site in
-                        Button("Accedi a \(site.name)") { loginSite = site }
+                        accountRow(site)
                     }
                     Button("Esci da tutti gli account", role: .destructive) { confirmLogout = true }
                 } header: {
                     Text("Account")
                 } footer: {
-                    Text("Serve solo per i contenuti che richiedono il login (es. alcune foto e storie di Instagram). Il login resta solo su questo iPhone.")
+                    Text("Serve solo per i contenuti che richiedono il login (es. alcune foto e storie di Instagram). Il login resta solo su questo iPhone. Scorri a sinistra su un account collegato per uscire.")
                 }
 
                 Section {
@@ -102,21 +103,64 @@ struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Fine") { dismiss() } }
             }
-            .sheet(item: $loginSite) { site in
-                LoginSheet(site: site) {
-                    Task { await CookieExporter.export(to: manager.cookiesFile) }
+            .sheet(item: $loginSite, onDismiss: {
+                Task {
+                    await CookieExporter.export(to: manager.cookiesFile)
+                    await refreshLogins()
+                }
+            }) { site in
+                LoginSheet(site: site, alreadyConnected: connected.contains(site.id)) {
+                    Task { await refreshLogins() }
                 }
             }
             .confirmationDialog("Uscire da tutti gli account?", isPresented: $confirmLogout, titleVisibility: .visible) {
                 Button("Esci", role: .destructive) {
                     Task {
                         await CookieExporter.logoutAll(cookiesFile: manager.cookiesFile)
+                        await refreshLogins()
                         message = "Disconnesso da tutti gli account."
                     }
                 }
             }
             .onAppear(perform: refreshSize)
+            .task { await refreshLogins() }
         }
+    }
+
+    @ViewBuilder
+    private func accountRow(_ site: LoginSite) -> some View {
+        let isOn = connected.contains(site.id)
+        Button {
+            loginSite = site
+        } label: {
+            HStack {
+                Text(isOn ? site.name : "Accedi a \(site.name)")
+                    .foregroundStyle(isOn ? Color.primary : Theme.amber)
+                Spacer()
+                if isOn {
+                    Label("Collegato", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .labelStyle(.titleAndIcon)
+                }
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            if isOn {
+                Button("Esci", role: .destructive) {
+                    Task {
+                        await LoginStatus.logout(site: site.id, cookiesFile: manager.cookiesFile)
+                        await refreshLogins()
+                        message = "Disconnesso da \(site.name)."
+                    }
+                }
+            }
+        }
+    }
+
+    private func refreshLogins() async {
+        let now = await LoginStatus.connectedSites()
+        withAnimation { connected = now }
     }
 
     private func run(_ work: @escaping () async -> String) {
@@ -135,13 +179,36 @@ struct SettingsView: View {
 
 struct LoginSheet: View {
     let site: LoginSite
+    /// Se eri già collegato (es. per cambiare account) non chiudo la pagina da solo.
+    var alreadyConnected = false
     let onDone: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var loggedIn = false
 
     var body: some View {
         NavigationStack {
-            WebView(url: site.url)
+            WebView(url: site.url, siteID: alreadyConnected ? nil : site.id) {
+                guard !loggedIn else { return }
+                withAnimation { loggedIn = true }
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                onDone()
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    dismiss()
+                }
+            }
                 .ignoresSafeArea(edges: .bottom)
+                .overlay(alignment: .top) {
+                    if loggedIn {
+                        Label("Accesso a \(site.name) riuscito", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16).padding(.vertical, 10)
+                            .background(Capsule().fill(Color.green))
+                            .padding(.top, 10)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
                 .navigationTitle(site.name)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -158,15 +225,47 @@ struct LoginSheet: View {
 
 struct WebView: UIViewRepresentable {
     let url: URL
+    var siteID: String?
+    var onLoggedIn: (() -> Void)?
+
+    func makeCoordinator() -> Coordinator { Coordinator(siteID: siteID, onLoggedIn: onLoggedIn) }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         let view = WKWebView(frame: .zero, configuration: config)
         view.allowsBackForwardNavigationGestures = true
+        config.websiteDataStore.httpCookieStore.add(context.coordinator)
         view.load(URLRequest(url: url))
         return view
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.configuration.websiteDataStore.httpCookieStore.remove(coordinator)
+    }
+
+    /// Osserva i cookie: appena compare quello di sessione, l'accesso è fatto.
+    final class Coordinator: NSObject, WKHTTPCookieStoreObserver {
+        let siteID: String?
+        let onLoggedIn: (() -> Void)?
+        private var fired = false
+
+        init(siteID: String?, onLoggedIn: (() -> Void)?) {
+            self.siteID = siteID
+            self.onLoggedIn = onLoggedIn
+        }
+
+        func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
+            guard let siteID, !fired else { return }
+            cookieStore.getAllCookies { [weak self] cookies in
+                guard let self, !self.fired else { return }
+                if cookies.contains(where: { LoginStatus.matches($0, site: siteID) }) {
+                    self.fired = true
+                    DispatchQueue.main.async { self.onLoggedIn?() }
+                }
+            }
+        }
+    }
 }
