@@ -116,10 +116,19 @@ final class DownloadManager: ObservableObject {
 
         if r["ok"] as? Bool == true, let list = r["files"] as? [[String: Any]] {
             var result: [MediaFile] = []
+            var conversionError: String?
             for item in list {
                 guard let path = item["path"] as? String else { continue }
                 let kind = MediaFile.Kind(rawValue: item["kind"] as? String ?? "") ?? .other
                 var url = URL(fileURLWithPath: path)
+                if kind == .video, !(await VideoMerger.isPlayable(url)) {
+                    // VP9/AV1: iOS non lo apre, lo converto in H.264
+                    do {
+                        url = try await convert(url, separateAudio: item["audio"] != nil)
+                    } catch {
+                        conversionError = error.localizedDescription
+                    }
+                }
                 if let audio = item["audio"] as? String, let merged = item["merged"] as? String {
                     statusText = "Unisco audio e video…"
                     let out = URL(fileURLWithPath: merged)
@@ -136,20 +145,21 @@ final class DownloadManager: ObservableObject {
             }
             files = result
 
-            if let w = r["warning"] as? String, !w.isEmpty {
-                warningText = w
-            }
+            let engineWarning = r["warning"] as? String ?? ""
             // Video che iOS non sa aprire: lo dico subito invece di salvare un file inutilizzabile
             var unplayable: [MediaFile] = []
             for f in result where f.kind == .video {
                 let ok = await VideoMerger.isPlayable(f.url)
                 if !ok { unplayable.append(f) }
             }
+            // l'avviso sul formato non serve più se la conversione è riuscita
+            if !engineWarning.isEmpty, r["convertible"] as? Bool != true { warningText = engineWarning }
             if !unplayable.isEmpty {
                 let ext = unplayable[0].url.pathExtension
                 warningText = "Il video scaricato è in un formato che iPhone non riesce ad aprire (\(ext)). "
                     + "Prova ad aggiornare i motori in Impostazioni o mandami il link per capire il problema."
-                if let w = r["warning"] as? String, !w.isEmpty { warningText? += "\n\nDettagli: " + w }
+                let details = [engineWarning, conversionError.map { "Conversione: \($0)." } ?? ""].filter { !$0.isEmpty }
+                if !details.isEmpty { warningText? += "\n\nDettagli: " + details.joined(separator: " ") }
                 files = result.map { f in
                     var f = f
                     if unplayable.contains(where: { $0.id == f.id }) { f.saved = true }  // non provare a salvarlo
@@ -188,6 +198,39 @@ final class DownloadManager: ObservableObject {
         }
 
         if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
+    }
+
+    /// Converte un video VP9/AV1 in H.264 e gli rimette l'audio originale. Ritorna il nuovo file.
+    private func convert(_ url: URL, separateAudio: Bool) async throws -> URL {
+        statusText = "Converto il video per iPhone…"
+        let base = url.deletingPathExtension()
+        let silent = base.appendingPathExtension("h264.mp4")
+        do {
+            try await VideoTranscoder.transcode(url, to: silent) { [weak self] p in
+                self?.statusText = "Converto il video per iPhone… \(Int(p * 100))%"
+            }
+            guard await VideoMerger.isPlayable(silent) else {
+                throw VideoMerger.MergeError(message: "il video convertito non è leggibile")
+            }
+            // Se l'audio è in un file a parte lo unisce chi mi ha chiamato
+            if !separateAudio, await VideoMerger.hasAudio(url) {
+                let full = base.appendingPathExtension("iphone.mp4")
+                do {
+                    try await VideoMerger.merge(video: silent, audio: url, output: full)
+                } catch {
+                    try? fm.removeItem(at: full)
+                    throw error
+                }
+                try? fm.removeItem(at: silent)
+                try? fm.removeItem(at: url)
+                return full
+            }
+            try? fm.removeItem(at: url)
+            return silent
+        } catch {
+            try? fm.removeItem(at: silent)
+            throw error
+        }
     }
 
     // MARK: - Salvataggio in Foto

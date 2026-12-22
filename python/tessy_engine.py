@@ -685,7 +685,7 @@ def download(arg):
             os.rename(out + ".riserva", out)
             PAIRS.update(unplayable[1])
             _set_state("", None)
-            return _ok(files=_describe(_collect(out)),
+            return _ok(files=_describe(_collect(out)), convertible=True,
                        warning=f"Il sito offre questo video solo in formato {', '.join(unplayable[0])}.")
         _set_state("", None)
         return _err(_friendly(errors, url, session_lost))
