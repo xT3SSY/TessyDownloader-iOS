@@ -149,6 +149,7 @@ final class DownloadManager: ObservableObject {
                 let ext = unplayable[0].url.pathExtension
                 warningText = "Il video scaricato è in un formato che iPhone non riesce ad aprire (\(ext)). "
                     + "Prova ad aggiornare i motori in Impostazioni o mandami il link per capire il problema."
+                if let w = r["warning"] as? String, !w.isEmpty { warningText? += "\n\nDettagli: " + w }
                 files = result.map { f in
                     var f = f
                     if unplayable.contains(where: { $0.id == f.id }) { f.saved = true }  // non provare a salvarlo

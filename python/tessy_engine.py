@@ -189,7 +189,38 @@ class _YtLog:
         self.errors.append(msg.strip())
 
 
+_H264_FIRST = (
+    "bv*[vcodec^=avc][protocol^=http][protocol!*=dash]+ba[ext=m4a][protocol^=http][protocol!*=dash]"
+    "/b[vcodec^=avc][protocol^=http][protocol!*=dash]"
+    "/bv*[vcodec^=avc][protocol^=http][protocol!*=dash]/"
+)
+
+
 def _ytdlp(url, out, cookies):
+    """Scarica con yt-dlp; se il file ha un codec che iPhone non apre, riprova chiedendo l'H.264."""
+    _ytdlp_run(url, out, cookies)
+    if not _bad_codecs(_collect(out)):
+        return
+    first, pairs, warns = out + ".primo", dict(PAIRS), list(WARNINGS)
+    os.rename(out, first)
+    os.makedirs(out)
+    PAIRS.clear()
+    WARNINGS.clear()
+    try:
+        _ytdlp_run(url, out, cookies, _H264_FIRST)
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+    if _collect(out):
+        shutil.rmtree(first, ignore_errors=True)
+        return
+    shutil.rmtree(out, ignore_errors=True)
+    os.rename(first, out)
+    PAIRS.clear()
+    PAIRS.update(pairs)
+    WARNINGS[:] = warns
+
+
+def _ytdlp_run(url, out, cookies, prefer=""):
     import yt_dlp
 
     log = _YtLog()
@@ -209,7 +240,7 @@ def _ytdlp(url, out, cookies):
         # scarico video (H.264 mp4) e audio (m4a) separati e l'app li unisce con AVFoundation.
         # Evito HLS/DASH a frammenti (m3u8): senza ffmpeg diventano file .mp4 "finti" (MPEG-TS)
         # che iOS non apre. "b" = miglior file unico con audio+video (anche con codec sconosciuti).
-        "format": (
+        "format": prefer + (
             "b[protocol^=http][protocol!*=dash]"
             "/bv*[protocol^=http][protocol!*=dash]+ba[protocol^=http][protocol!*=dash]"
             "/b[protocol!*=m3u8]"
@@ -292,6 +323,52 @@ def _is_mpegts(path):
         return len(head) > 376 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47
     except OSError:
         return False
+
+
+def _stsd_entries(f, start, end):
+    """Posizione e sigla (avc1, hvc1, vp09, mp4a…) delle tracce dichiarate in un MP4."""
+    pos = start
+    while pos + 8 <= end:
+        f.seek(pos)
+        head = f.read(16)
+        if len(head) < 8:
+            return
+        size, kind, skip = int.from_bytes(head[:4], "big"), head[4:8], 8
+        if size == 1 and len(head) == 16:
+            size, skip = int.from_bytes(head[8:16], "big"), 16
+        elif size == 0:
+            size = end - pos
+        if size < skip:
+            return
+        if kind in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+            yield from _stsd_entries(f, pos + skip, min(pos + size, end))
+        elif kind == b"stsd":
+            f.seek(pos + skip + 12)  # versione, numero di voci, dimensione della prima voce
+            yield pos + skip + 12, f.read(4).decode("latin-1")
+        pos += size
+
+
+_BAD_CODECS = {"vp08": "VP8", "vp09": "VP9", "av01": "AV1"}
+
+
+def _bad_codecs(files):
+    """Codec che iPhone non apre, letti dai file veri: spesso il sito non li dichiara.
+    I video HEVC marcati "hev1" li correggo in "hvc1", l'unica sigla che iOS accetta."""
+    bad = set()
+    for p in files:
+        if _kind(p) != "video":
+            continue
+        try:
+            with open(p, "r+b") as f:
+                for pos, codec in list(_stsd_entries(f, 0, os.path.getsize(p))):
+                    if codec == "hev1":
+                        f.seek(pos)
+                        f.write(b"hvc1")
+                    elif codec in _BAD_CODECS:
+                        bad.add(_BAD_CODECS[codec])
+        except OSError:
+            pass
+    return sorted(bad)
 
 
 def _img_score(u):
@@ -569,6 +646,7 @@ def download(arg):
         os.makedirs(out, exist_ok=True)
         errors = []
         session_lost = False
+        unplayable = None  # file scaricati ma con un codec che iPhone non apre: li tengo come ultima scelta
         WARNINGS.clear()
         PAIRS.clear()
         for name, fn in _order(url):
@@ -588,13 +666,27 @@ def download(arg):
             if any(_is_mpegts(p) for p in files if _kind(p) == "video"):
                 errors.append(f"{name}: il sito fornisce solo un flusso HLS che senza ffmpeg non è convertibile")
                 files = []
-            if files:
+            bad = _bad_codecs(files)
+            if files and not bad:
+                if unplayable:
+                    shutil.rmtree(out + ".riserva", ignore_errors=True)
                 _set_state("", None)
                 return _ok(files=_describe(files), warning=" ".join(WARNINGS))
+            if bad and not unplayable:
+                os.rename(out, out + ".riserva")
+                unplayable = (bad, dict(PAIRS))
+            PAIRS.clear()
+            WARNINGS.clear()
             shutil.rmtree(out, ignore_errors=True)
             os.makedirs(out, exist_ok=True)
 
         shutil.rmtree(out, ignore_errors=True)
+        if unplayable:
+            os.rename(out + ".riserva", out)
+            PAIRS.update(unplayable[1])
+            _set_state("", None)
+            return _ok(files=_describe(_collect(out)),
+                       warning=f"Il sito offre questo video solo in formato {', '.join(unplayable[0])}.")
         _set_state("", None)
         return _err(_friendly(errors, url, session_lost))
     except BaseException as e:  # noqa: BLE001
