@@ -498,9 +498,50 @@ def _order(url):
     return (b, a) if gallery_first else (a, b)
 
 
-def _friendly(errors, url=""):
+def _has_ig_session(path):
+    """True se il file dei cookie contiene la sessione di Instagram."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                c = line.rstrip("\r\n").split("\t")
+                if len(c) >= 7 and c[0].lower().endswith("instagram.com") and c[5] == "sessionid" and c[6]:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _run_with_cookies(fn, url, out, cookies):
+    """Ogni estrattore lavora su una copia dei cookie: yt-dlp riscrive il file alla fine e, se il sito
+    annulla la sessione, quelli dopo partirebbero senza login.
+    Ritorna True se Instagram ha annullato la sessione che gli abbiamo passato."""
+    if not cookies:
+        fn(url, out, None)
+        return False
+    tmp = f"{cookies}.{uuid.uuid4().hex[:8]}.tmp"
+    shutil.copyfile(cookies, tmp)
+    had = _has_ig_session(tmp)
+    try:
+        fn(url, out, tmp)
+    except BaseException as e:  # noqa: BLE001
+        e.ig_session_lost = had and not _has_ig_session(tmp)
+        raise
+    finally:
+        lost = had and not _has_ig_session(tmp)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return lost
+
+
+def _friendly(errors, url="", session_lost=False):
     text = " | ".join(errors)
     low = text.lower()
+    if "instagram.com" in url and session_lost:
+        return ("Instagram ha rifiutato l'accesso salvato: la sessione è scaduta o è stata annullata, anche se "
+                "l'app ti mostra ancora collegato. Vai in Impostazioni, scorri a sinistra su Instagram › Esci, "
+                "poi accedi di nuovo e riprova.\n\nDettagli: " + text[:400])
     if "instagram.com" in url and ("codice 4" in low or "empty media" in low or "nessun" in low):
         return ("Instagram non ha mostrato questo contenuto senza accesso. Vai in Impostazioni › "
                 "Accedi a Instagram, fai il login e riprova.\n\nDettagli: " + text[:400])
@@ -527,16 +568,18 @@ def download(arg):
         out = os.path.join(a["out"], uuid.uuid4().hex[:10])
         os.makedirs(out, exist_ok=True)
         errors = []
+        session_lost = False
         WARNINGS.clear()
         PAIRS.clear()
         for name, fn in _order(url):
             _set_state("Analizzo il link…", None)
             try:
-                fn(url, out, cookies)
+                session_lost |= _run_with_cookies(fn, url, out, cookies)
                 if not _collect(out):
                     errors.append(f"{name}: nessun file scaricato")
             except BaseException as e:  # noqa: BLE001  (anche SystemExit)
                 traceback.print_exc()
+                session_lost |= getattr(e, "ig_session_lost", False)
                 text = str(e)
                 if not text or text == "None":
                     text = "link non riconosciuto" if type(e).__name__ == "NoExtractorError" else type(e).__name__
@@ -553,7 +596,7 @@ def download(arg):
 
         shutil.rmtree(out, ignore_errors=True)
         _set_state("", None)
-        return _err(_friendly(errors, url))
+        return _err(_friendly(errors, url, session_lost))
     except BaseException as e:  # noqa: BLE001
         traceback.print_exc()
         _set_state("", None)
