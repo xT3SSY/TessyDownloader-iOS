@@ -22,6 +22,8 @@ final class DownloadManager: ObservableObject {
     @Published var files: [MediaFile] = []
     @Published var errorText: String?
     @Published var warningText: String?
+    /// Link di Instagram che senza account non si scarica: l'app chiede se usare quello dell'utente.
+    @Published var accountRequest: String?
     @Published var lastSaveMessage: String?
 
     /// Post con più foto/video: l'utente sceglie cosa tenere prima del salvataggio.
@@ -70,7 +72,8 @@ final class DownloadManager: ObservableObject {
 
     // MARK: - Download
 
-    func download(_ text: String) async {
+    /// Instagram viene usato sempre senza account, a meno che `useAccount` sia true (dopo la conferma).
+    func download(_ text: String, useAccount: Bool = false) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isWorking else { return }
         if !engineReady { await boot() }
@@ -79,6 +82,7 @@ final class DownloadManager: ObservableObject {
         isWorking = true
         errorText = nil
         warningText = nil
+        accountRequest = nil
         lastSaveMessage = nil
         files = []
         selecting = false
@@ -109,6 +113,7 @@ final class DownloadManager: ObservableObject {
             "url": trimmed,
             "out": downloadsDir.path,
             "cookies": cookies,
+            "use_account": useAccount,
         ])
         poller.cancel()
         progress = nil
@@ -169,8 +174,7 @@ final class DownloadManager: ObservableObject {
                 for f in result where f.kind == .video {
                     let audioOK = await VideoMerger.hasAudio(f.url)
                     if !audioOK {
-                        warningText = "Questo video è stato scaricato senza audio (il sito non l'ha fornito). "
-                            + "Se è di Instagram/TikTok prova ad accedere in Impostazioni e riscaricare."
+                        warningText = "Questo video è stato scaricato senza audio (il sito non l'ha fornito)."
                         break
                     }
                 }
@@ -194,6 +198,7 @@ final class DownloadManager: ObservableObject {
         } else {
             statusText = ""
             errorText = r["error"] as? String ?? "Errore sconosciuto"
+            if r["needs_account"] as? Bool == true { accountRequest = trimmed }
             UINotificationFeedbackGenerator().notificationOccurred(.error)
         }
 

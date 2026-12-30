@@ -35,6 +35,21 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showSettings) { SettingsView() }
+            .alert(
+                "Usare il tuo account Instagram?",
+                isPresented: Binding(
+                    get: { manager.accountRequest != nil },
+                    set: { if !$0 { manager.accountRequest = nil } }
+                ),
+                presenting: manager.accountRequest
+            ) { request in
+                Button("Usa il mio account") {
+                    Task { await manager.download(request, useAccount: true) }
+                }
+                Button("Annulla", role: .cancel) {}
+            } message: { _ in
+                Text("Senza account questo contenuto non si scarica. Instagram può limitare gli account usati per scaricare: vale solo per questo download.")
+            }
         }
         .task { await manager.boot() }
         .onAppear(perform: checkClipboard)

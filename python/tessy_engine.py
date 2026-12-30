@@ -283,10 +283,7 @@ def _ytdlp_run(url, out, cookies, prefer=""):
     if info and _without_audio(info):
         site = (info.get("extractor_key") or info.get("extractor") or "").lower()
         if "instagram" in site:
-            WARNINGS.append(
-                "Instagram ha fornito il video senza audio: succede se non sei collegato. "
-                "Vai in Impostazioni › Accedi a Instagram e riscarica."
-            )
+            WARNINGS.append("Su Instagram questo video risulta senza audio.")
         else:
             WARNINGS.append("Il sito ha fornito questo video senza audio.")
 
@@ -553,7 +550,11 @@ def _describe(files):
     return sorted(result, key=lambda d: d["path"])
 
 
-def _order(url):
+_IG_RE = re.compile(r"https?://(?:[\w-]+\.)*(?:instagram\.com|instagr\.am)/", re.I)
+_IG_STORY_RE = re.compile(r"instagram\.com/(?:stories|s)/", re.I)
+
+
+def _order(url, use_account=False):
     """Per i post con foto/caroselli gallery-dl è migliore; per i video yt-dlp."""
     u = url.lower()
     gallery_first = (
@@ -567,6 +568,11 @@ def _order(url):
     a, b = ("yt-dlp", _ytdlp), ("gallery-dl", _gallerydl)
     if "tiktok.com/" in u:
         return (("tiktok", _tiktok_direct), a, b)
+    if _IG_RE.match(u) and not use_account:
+        # senza account gallery-dl viene sempre respinto: non lo provo, per fare meno richieste
+        if "/p/" in u:
+            return (("instagram", _instagram_public),)
+        return (a, ("instagram foto", _ytdlp_images))
     if "instagram.com/p/" in u:
         # gallery-dl è il migliore per i caroselli ma vuole il login; altrimenti foto + video "pubblici"
         return (b, ("instagram", _instagram_public))
@@ -588,7 +594,16 @@ def _has_ig_session(path):
     return False
 
 
-def _run_with_cookies(fn, url, out, cookies):
+def _copy_cookies(src, dst, with_instagram):
+    """Copia i cookie; quelli di Instagram solo se l'utente ha accettato di usare il suo account."""
+    with open(src, encoding="utf-8") as f, open(dst, "w", encoding="utf-8") as g:
+        for line in f:
+            domain = line.split("\t")[0].lower().replace("#httponly_", "")
+            if with_instagram or not domain.endswith("instagram.com"):
+                g.write(line)
+
+
+def _run_with_cookies(fn, url, out, cookies, use_account=False):
     """Ogni estrattore lavora su una copia dei cookie: yt-dlp riscrive il file alla fine e, se il sito
     annulla la sessione, quelli dopo partirebbero senza login.
     Ritorna True se Instagram ha annullato la sessione che gli abbiamo passato."""
@@ -596,7 +611,7 @@ def _run_with_cookies(fn, url, out, cookies):
         fn(url, out, None)
         return False
     tmp = f"{cookies}.{uuid.uuid4().hex[:8]}.tmp"
-    shutil.copyfile(cookies, tmp)
+    _copy_cookies(cookies, tmp, use_account)
     had = _has_ig_session(tmp)
     try:
         fn(url, out, tmp)
@@ -612,16 +627,30 @@ def _run_with_cookies(fn, url, out, cookies):
     return lost
 
 
-def _friendly(errors, url="", session_lost=False):
+_IG_RATE_LIMIT = "exceeded the rate-limit"
+
+
+def _friendly(errors, url="", session_lost=False, use_account=False, has_account=False):
     text = " | ".join(errors)
     low = text.lower()
-    if "instagram.com" in url and session_lost:
+    is_ig = bool(_IG_RE.match(url))
+    if is_ig and not use_account:
+        if _IG_RATE_LIMIT in low:
+            return ("Instagram ha bloccato per un po' i download senza account: ne hai fatti troppi di fila. "
+                    "Riprova più tardi.\n\nDettagli: " + text[:400])
+        msg = "Instagram non mostra questo contenuto a chi non è collegato"
+        msg += "." if _IG_STORY_RE.search(url) else ", oppure il post non esiste più."
+        if not has_account:
+            msg += (" Per scaricarlo serve l'accesso in Impostazioni, ma Instagram può limitare gli account "
+                    "usati così: meglio un account secondario.")
+        return msg + ("\n\nDettagli: " + text[:400] if text else "")
+    if is_ig and session_lost:
         return ("Instagram ha rifiutato l'accesso salvato: la sessione è scaduta o è stata annullata, anche se "
                 "l'app ti mostra ancora collegato. Vai in Impostazioni, scorri a sinistra su Instagram › Esci, "
                 "poi accedi di nuovo e riprova.\n\nDettagli: " + text[:400])
-    if "instagram.com" in url and ("codice 4" in low or "empty media" in low or "nessun" in low):
-        return ("Instagram non ha mostrato questo contenuto senza accesso. Vai in Impostazioni › "
-                "Accedi a Instagram, fai il login e riprova.\n\nDettagli: " + text[:400])
+    if is_ig and ("codice 4" in low or "empty media" in low or "nessun" in low):
+        return ("Instagram non ha mostrato questo contenuto nemmeno con il tuo account: potrebbe essere privato, "
+                "scaduto o eliminato.\n\nDettagli: " + text[:400])
     if "login" in low or "log in" in low or "cookies" in low or "private" in low or "401" in low:
         return ("Questo contenuto richiede l'accesso. Vai in Impostazioni › Accedi "
                 "e fai il login al sito, poi riprova.\n\nDettagli: " + text[:400])
@@ -642,6 +671,21 @@ def download(arg):
         if cookies and not os.path.exists(cookies):
             cookies = None
 
+        # Instagram: di base senza account (può limitarlo); lo uso solo se l'utente lo conferma nell'app.
+        use_account = bool(a.get("use_account"))
+        has_account = bool(cookies) and _has_ig_session(cookies)
+        use_account = use_account and has_account
+
+        def fail(errors, session_lost=False):
+            text = _friendly(errors, url, session_lost, use_account, has_account)
+            ask = (bool(_IG_RE.match(url)) and has_account and not use_account
+                   and _IG_RATE_LIMIT not in " ".join(errors).lower())
+            return json.dumps({"ok": False, "error": text, "needs_account": ask})
+
+        if _IG_STORY_RE.search(url) and not use_account:
+            _set_state("", None)
+            return fail([])  # le storie richiedono sempre l'accesso: inutile provare
+
         out = os.path.join(a["out"], uuid.uuid4().hex[:10])
         os.makedirs(out, exist_ok=True)
         errors = []
@@ -649,10 +693,10 @@ def download(arg):
         unplayable = None  # file scaricati ma con un codec che iPhone non apre: li tengo come ultima scelta
         WARNINGS.clear()
         PAIRS.clear()
-        for name, fn in _order(url):
+        for name, fn in _order(url, use_account):
             _set_state("Analizzo il link…", None)
             try:
-                session_lost |= _run_with_cookies(fn, url, out, cookies)
+                session_lost |= _run_with_cookies(fn, url, out, cookies, use_account)
                 if not _collect(out):
                     errors.append(f"{name}: nessun file scaricato")
             except BaseException as e:  # noqa: BLE001  (anche SystemExit)
@@ -688,7 +732,7 @@ def download(arg):
             return _ok(files=_describe(_collect(out)), convertible=True,
                        warning=f"Il sito offre questo video solo in formato {', '.join(unplayable[0])}.")
         _set_state("", None)
-        return _err(_friendly(errors, url, session_lost))
+        return fail(errors, session_lost)
     except BaseException as e:  # noqa: BLE001
         traceback.print_exc()
         _set_state("", None)

@@ -33,6 +33,10 @@ Da Instagram: Condividi › il tuo comando → TessyDL si apre e scarica.
 
 Impostazioni ⚙️ › **Accedi a Instagram** (o TikTok, X…). Il login resta solo sull'iPhone.
 
+Instagram viene usato **senza account**: foto, caroselli e reel pubblici non ne hanno bisogno.
+Se un contenuto (es. una storia) richiede il login, l'app chiede conferma prima di usare il tuo account.
+Instagram può limitare gli account usati per scaricare: meglio un account secondario.
+
 ## Se un sito smette di funzionare
 
 Impostazioni ⚙️ › **Aggiorna yt-dlp e gallery-dl**, poi chiudi e riapri l'app.

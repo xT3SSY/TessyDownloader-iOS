@@ -44,7 +44,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Account")
                 } footer: {
-                    Text("Serve solo per i contenuti che richiedono il login (es. alcune foto e storie di Instagram). Il login resta solo su questo iPhone. Scorri a sinistra su un account collegato per uscire.")
+                    Text("Serve solo per i contenuti che richiedono il login (es. le storie di Instagram). Instagram viene usato senza account: se serve il tuo, l'app te lo chiede ogni volta. Il login resta solo su questo iPhone. Scorri a sinistra su un account collegato per uscire.")
                 }
 
                 Section {
